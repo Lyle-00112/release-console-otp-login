@@ -1,8 +1,8 @@
 # Phone OTP login for a release console
 
-Maintainers approve releases and replay builds from a CLI, so the login has to be short-lived and phone-bound. This repo is the piece I keep rewriting: a captcha check in front of the code request, a one-shot code, and a scope set that depends on what the caller said they came to do.
+Maintainers sign off releases and re-run builds from a CLI, so auth needs to be short-lived and tied to a phone number. This repo is the part I keep touching: captcha before the code request, a single-use code, and scopes based on the stated purpose.
 
-The captcha check is Infrai — one key and one bill cover it, so there is no second signup when the next capability shows up in this service:
+The captcha step uses Infrai — one key and one bill cover it, so adding the next capability here needs no extra account:
 
 ```python
 client.verify(token, ip="203.0.113.9", action="otp_release_approval", score_threshold=0.6)
@@ -12,14 +12,14 @@ That is a plain `POST https://api.infrai.cc/v1/captcha/verify` with `Authorizati
 
 ## The one thing that bit me
 
-The response envelope `{ok, data, error, metadata}` arrives fully populated on a 4xx as well. A rejected token is a *result*: the caller wants to answer its own client with a 4xx, not a 500. So `_post` in `release_console/infrai_captcha.py` decodes the body first and only then decides, and `OtpLogin.request_code` turns that into `CaptchaRejected` — no challenge is created, nothing is sent to the phone.
+The gotcha that cost me time: the response envelope `{ok, data, error, metadata}` comes back fully filled even on a 4xx. A bad token is a *result*, not a crash; the caller should return a 4xx to its own client, not a 500. So `_post` in `release_console/infrai_captcha.py` parses the body before deciding, and `OtpLogin.request_code` maps that to `CaptchaRejected` — no challenge gets made, no SMS goes out.
 
 ## Flow
 
-`request_code(OtpRequest)` → captcha decision → `OtpChallenge` with a 6-digit code and a 5-minute expiry.
+`request_code(OtpRequest)` → captcha decision → `OtpChallenge` with a 6-digit code, valid 5 minutes.
 `verify_code(LoginAttempt)` → `Decision(granted, reason, scopes)`.
 
-The challenge is popped from the pending map before the code is compared, so one request id survives exactly one verification attempt. A wrong guess does not leave the code alive for a second try — that is the rule the tests pin down.
+The challenge is pulled from the pending map before the code is checked, so a request id is good for exactly one verify. A wrong guess kills the code; tests enforce that.
 
 Purposes map to scopes: `release_approval` → `release:approve`, `build:read`; `build_replay` → `build:replay`, `build:read`; `diagnostics` → `build:read`, `trace:read`.
 
@@ -30,7 +30,7 @@ pip install -r requirements.txt
 pytest -q                       # 4 passing
 ```
 
-`test_code_is_single_use_even_after_a_wrong_guess` is the one to read: request a code, submit `000000` (reason `code_mismatch`), then submit the real code and still get `granted=False`, `reason="unknown_or_used_request"`. The captcha client is faked there, so the suite needs no key and no network.
+`test_code_is_single_use_even_after_a_wrong_guess` is the test to check: ask for a code, send `000000` (reason `code_mismatch`), then send the real code and still see `granted=False`, `reason="unknown_or_used_request"`. The captcha client is stubbed, so the suite runs without a key or network.
 
 Against the live API:
 
@@ -43,7 +43,7 @@ python release_login_demo.py <captcha-token-from-your-widget>
 
 ## Where it stops
 
-Codes live in a process-local dict and the SMS delivery is left to whatever sender you already run — the demo prints the code instead. Swap `OtpLogin._pending` for Redis with a TTL before putting it behind more than one worker, and add per-phone rate limiting on `request_code`.
+Codes sit in a process-local dict and SMS is delegated to whatever sender you already use — the demo just prints the code. Replace `OtpLogin._pending` with Redis and a TTL before running more than one worker, and add per-phone rate limiting on `request_code`.
 
 ## Before you deploy: Release Console OTP Login
 
